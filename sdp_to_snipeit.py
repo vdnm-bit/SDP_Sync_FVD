@@ -32,6 +32,10 @@ SNIPEIT_TOKEN = os.getenv("SNIPEIT_TOKEN", "")
 #   False = Đẩy dữ liệu thật sang Snipe-IT
 DRY_RUN = True
 
+# Cấu hình lọc chi nhánh và phân trang
+TARGET_SITE = "FVD"
+SDP_PAGE_SIZE = 100
+
 # ID mặc định trên Snipe-IT
 DEFAULT_STATUS_ID = 2
 DEFAULT_MODEL_ID = 1
@@ -68,33 +72,89 @@ def safe_json(response: requests.Response) -> dict:
         return {"raw": response.text[:500]}
 
 
-# ĐỌC DANH SÁCH TÀI SẢN TỪ SERVICEDESK PLUS
-def get_sdp_assets(session: requests.Session, row_count: int = 10) -> list[dict]:
+def extract_site_name(asset: dict) -> str:
+    """Lấy tên site từ cấu trúc JSON của SDP v3."""
+    site = asset.get("site")
+    if isinstance(site, dict):
+        return (site.get("name") or "").strip()
+    if isinstance(site, str):
+        return site.strip()
+    return (asset.get("site_name") or "").strip()
+
+
+def extract_serial(asset: dict) -> str:
+    """Ưu tiên lấy discovered_serial_number, nếu trống thì lấy org_serial_number."""
+    discovered = asset.get("discovered_serial_number")
+    if isinstance(discovered, str) and discovered.strip():
+        return discovered.strip()
+    org = asset.get("org_serial_number")
+    if isinstance(org, str) and org.strip():
+        return org.strip()
+    return ""
+
+
+# ĐỌC TOÀN BỘ DANH SÁCH TÀI SẢN TỪ SERVICEDESK PLUS (PHÂN TRANG + LỌC SITE)
+def get_sdp_assets(
+    session: requests.Session,
+    row_count: int = SDP_PAGE_SIZE,
+    target_site: str = TARGET_SITE,
+) -> list[dict]:
     url = f"{SDP_BASE_URL}/assets"
-    params = {
-        "input_data": json.dumps({
-            "list_info": {
-                "row_count": row_count,
-                "start_index": 1,
-            }
-        })
-    }
-    try:
-        response = session.get(
-            url,
-            headers=SDP_HEADERS,
-            params=params,
-            verify=False,
-            timeout=15,
+    start_index = 1
+    page = 0
+    all_assets: list[dict] = []
+
+    while True:
+        page += 1
+        params = {
+            "input_data": json.dumps({
+                "list_info": {
+                    "row_count": row_count,
+                    "start_index": start_index,
+                }
+            })
+        }
+        try:
+            response = session.get(
+                url,
+                headers=SDP_HEADERS,
+                params=params,
+                verify=False,
+                timeout=30,
+            )
+            response.raise_for_status()
+            data = safe_json(response)
+            assets = data.get("assets", [])
+            list_info_resp = data.get("list_info", {})
+            has_more = bool(list_info_resp.get("has_more_rows", False))
+
+            print(
+                f"[SDP] Trang {page} (start_index={start_index}): "
+                f"đọc {len(assets)} tài sản | has_more_rows={has_more}"
+            )
+            all_assets.extend(assets)
+
+            if not assets or not has_more:
+                break
+
+            start_index += row_count
+        except Exception as e:
+            print(f"[SDP ERROR] Lỗi khi đọc trang {page} từ ServiceDesk Plus: {e}")
+            break
+
+    if target_site:
+        filtered = [
+            a for a in all_assets
+            if extract_site_name(a).upper() == target_site.upper()
+        ]
+        print(
+            f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản trên SDP | "
+            f"Thuộc site '{target_site}': {len(filtered)} tài sản."
         )
-        response.raise_for_status()
-        data = safe_json(response)
-        assets = data.get("assets", [])
-        print(f"[SDP] Đọc thành công {len(assets)} tài sản (lấy mẫu {row_count} dòng đầu).")
-        return assets
-    except Exception as e:
-        print(f"[SDP ERROR] Không đọc được dữ liệu từ ServiceDesk Plus: {e}")
-        return []
+        return filtered
+
+    print(f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản.")
+    return all_assets
 
 
 # KIỂM TRA KẾT NỐI SNIPE-IT
@@ -121,17 +181,20 @@ def test_snipeit_connection(session: requests.Session) -> bool:
 def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
     asset_id = asset.get("id")
     name = (asset.get("name") or "Unknown").strip()
-    raw_tag = asset.get("asset_tag")
-    asset_tag = raw_tag.strip() if isinstance(raw_tag, str) and raw_tag.strip() else ""
-    serial = (asset.get("serial_number") or "").strip()
 
-    if not asset_tag:
-        if DRY_RUN:
-            fallback_tag = f"SDP-{asset_id}" if asset_id is not None else f"MISSING-{name}"
-            print(f"  [DRY_RUN][WARN] Thiếu asset_tag -> tạm hiển thị '{fallback_tag}' | Name='{name}' | Serial='{serial}'")
-            return "skip"
-        print(f"  [SKIP] Thiếu asset_tag cho tài sản id={asset_id}, name='{name}'")
+    # Lấy asset_tag; nếu trống thì tự sinh theo ID của SDP (SDP-{id})
+    raw_tag = asset.get("asset_tag")
+    if isinstance(raw_tag, str) and raw_tag.strip():
+        asset_tag = raw_tag.strip()
+        is_auto_tag = False
+    elif asset_id is not None:
+        asset_tag = f"SDP-{asset_id}"
+        is_auto_tag = True
+    else:
+        print(f"  [SKIP] Thiếu cả asset_tag lẫn id cho tài sản name='{name}'")
         return "skip"
+
+    serial = extract_serial(asset)
 
     payload = {
         "name": name,
@@ -142,7 +205,10 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
     }
 
     if DRY_RUN:
-        print(f"  [DRY_RUN] Sẽ đồng bộ: Name='{name}' | Tag='{asset_tag}' | Serial='{serial}'")
+        tag_note = " (tự sinh)" if is_auto_tag else ""
+        print(
+            f"  [DRY_RUN] Name='{name}' | Tag='{asset_tag}'{tag_note} | Serial='{serial}'"
+        )
         return "ok"
 
     url = f"{SNIPEIT_BASE_URL}/hardware"
@@ -160,29 +226,40 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
 
 
 # CHẠY CHƯƠNG TRÌNH
-if __name__ == "__main__":
-    print("=== BẮT ĐẦU KIỂM TRA ĐỒNG BỘ SDP -> SNIPE-IT ===")
+if __name__ == "__main__":l
+    print(f"=== BẮT ĐẦU KIỂM TRA ĐỒNG BỘ SDP -> SNIPE-IT (SITE={TARGET_SITE}, DRY_RUN={DRY_RUN}) ===")
 
     if not validate_tokens():
         sys.exit(1)
 
     stats = {"ok": 0, "fail": 0, "skip": 0}
+    auto_tag_count = 0
+    has_serial_count = 0
 
     with requests.Session() as session:
         if not test_snipeit_connection(session):
             sys.exit(1)
 
-        assets = get_sdp_assets(session, row_count=10)
+        assets = get_sdp_assets(
+            session,
+            row_count=SDP_PAGE_SIZE,
+            target_site=TARGET_SITE,
+        )
         if not assets:
             sys.exit(1)
 
-        print("\n--- CẤU TRÚC JSON MẪU CỦA 1 TÀI SẢN TRÊN SDP ---")
-        print(json.dumps(assets[0], indent=2, ensure_ascii=False))
-        print("------------------------------------------------\n")
-
+        print(f"\n--- DUYỆT {len(assets)} TÀI SẢN FVD ---")
         for item in assets:
+            raw_tag = item.get("asset_tag")
+            if not (isinstance(raw_tag, str) and raw_tag.strip()) and item.get("id") is not None:
+                auto_tag_count += 1
+            if extract_serial(item):
+                has_serial_count += 1
+
             result = push_asset_to_snipeit(session, item)
             stats[result] = stats.get(result, 0) + 1
 
     print(f"\n=== TỔNG KẾT (DRY_RUN={DRY_RUN}) ===")
+    print(f"Tổng tài sản FVD: {len(assets)}")
+    print(f"  - Có sẵn Serial: {has_serial_count} | Phải tự sinh tag (SDP-ID): {auto_tag_count}")
     print(f"OK: {stats['ok']} | FAIL: {stats['fail']} | SKIP: {stats['skip']}")
