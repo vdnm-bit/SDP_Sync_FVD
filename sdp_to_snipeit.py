@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import quote
 import requests
 import urllib3
 
@@ -182,7 +183,35 @@ def test_snipeit_connection(session: requests.Session) -> bool:
         return False
 
 
-# HÀM ĐẨY 1 TÀI SẢN SANG SNIPE-IT
+# TRA CỨU TÀI SẢN TRÊN SNIPE-IT THEO ASSET_TAG
+def find_snipeit_asset_by_tag(
+    session: requests.Session,
+    asset_tag: str,
+) -> tuple[dict | None, str | None]:
+    """
+    Trả về (asset_dict, None) nếu tìm thấy,
+    (None, None) nếu chưa tồn tại,
+    (None, error_msg) nếu lỗi kết nối/API.
+    """
+    encoded_tag = quote(asset_tag, safe="")
+    url = f"{SNIPEIT_BASE_URL}/hardware/bytag/{encoded_tag}"
+    try:
+        res = session.get(url, headers=SNIPEIT_HEADERS, timeout=15)
+        body = safe_json(res)
+        if res.status_code == 404:
+            return None, None
+        if not res.ok:
+            return None, f"HTTP {res.status_code} | {body}"
+        if body.get("status") == "error":
+            return None, None
+        if body.get("id") is not None:
+            return body, None
+        return None, None
+    except Exception as e:
+        return None, f"Exception: {e}"
+
+
+# HÀM ĐẨY / CẬP NHẬT 1 TÀI SẢN SANG SNIPE-IT
 def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
     asset_id = asset.get("id")
     name = (asset.get("name") or "Unknown").strip()
@@ -209,24 +238,53 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
         "model_id": DEFAULT_MODEL_ID,
     }
 
+    existing, lookup_err = find_snipeit_asset_by_tag(session, asset_tag)
+    if lookup_err:
+        print(f"  [FAIL] Tra cứu {name} (tag={asset_tag}) -> {lookup_err}")
+        return "fail"
+
+    tag_note = " (tự sinh)" if is_auto_tag else ""
+
     if DRY_RUN:
-        tag_note = " (tự sinh)" if is_auto_tag else ""
+        if existing:
+            snipeit_id = existing.get("id")
+            print(
+                f"  [DRY_RUN][UPDATE] id={snipeit_id} | Name='{name}' | "
+                f"Tag='{asset_tag}'{tag_note} | Serial='{serial}'"
+            )
+            return "updated"
         print(
-            f"  [DRY_RUN] Name='{name}' | Tag='{asset_tag}'{tag_note} | Serial='{serial}'"
+            f"  [DRY_RUN][CREATE] Name='{name}' | "
+            f"Tag='{asset_tag}'{tag_note} | Serial='{serial}'"
         )
-        return "ok"
+        return "created"
+
+    if existing:
+        snipeit_id = existing.get("id")
+        url = f"{SNIPEIT_BASE_URL}/hardware/{snipeit_id}"
+        try:
+            res = session.patch(url, headers=SNIPEIT_HEADERS, json=payload, timeout=15)
+            body = safe_json(res)
+            if res.ok and body.get("status") == "success":
+                print(f"  [UPDATE] Đã cập nhật: {name} (tag={asset_tag}, id={snipeit_id})")
+                return "updated"
+            print(f"  [FAIL][UPDATE] {name} (tag={asset_tag}, id={snipeit_id}) -> HTTP {res.status_code} | {body}")
+            return "fail"
+        except Exception as e:
+            print(f"  [FAIL][UPDATE] {name} (tag={asset_tag}, id={snipeit_id}) -> Exception: {e}")
+            return "fail"
 
     url = f"{SNIPEIT_BASE_URL}/hardware"
     try:
         res = session.post(url, headers=SNIPEIT_HEADERS, json=payload, timeout=15)
         body = safe_json(res)
         if res.ok and body.get("status") == "success":
-            print(f"  [OK] Đã tạo tài sản: {name} (tag={asset_tag})")
-            return "ok"
-        print(f"  [FAIL] {name} (tag={asset_tag}) -> HTTP {res.status_code} | {body}")
+            print(f"  [CREATE] Đã tạo tài sản: {name} (tag={asset_tag})")
+            return "created"
+        print(f"  [FAIL][CREATE] {name} (tag={asset_tag}) -> HTTP {res.status_code} | {body}")
         return "fail"
     except Exception as e:
-        print(f"  [FAIL] {name} (tag={asset_tag}) -> Exception: {e}")
+        print(f"  [FAIL][CREATE] {name} (tag={asset_tag}) -> Exception: {e}")
         return "fail"
 
 
@@ -237,7 +295,7 @@ if __name__ == "__main__":
     if not validate_tokens():
         sys.exit(1)
 
-    stats = {"ok": 0, "fail": 0, "skip": 0}
+    stats = {"created": 0, "updated": 0, "fail": 0, "skip": 0}
     auto_tag_count = 0
     has_serial_count = 0
 
@@ -271,4 +329,7 @@ if __name__ == "__main__":
     print(f"\n=== TỔNG KẾT (DRY_RUN={DRY_RUN}) ===")
     print(f"Tổng tài sản FVD: {len(assets)}")
     print(f"  - Có sẵn Serial: {has_serial_count} | Phải tự sinh tag (SDP-ID): {auto_tag_count}")
-    print(f"OK: {stats['ok']} | FAIL: {stats['fail']} | SKIP: {stats['skip']}")
+    print(
+        f"CREATED: {stats['created']} | UPDATED: {stats['updated']} | "
+        f"FAIL: {stats['fail']} | SKIP: {stats['skip']}"
+    )
