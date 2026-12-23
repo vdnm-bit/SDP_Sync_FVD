@@ -93,68 +93,73 @@ def extract_serial(asset: dict) -> str:
     return ""
 
 
-# ĐỌC TOÀN BỘ DANH SÁCH TÀI SẢN TỪ SERVICEDESK PLUS (PHÂN TRANG + LỌC SITE)
-def get_sdp_assets(
+# ĐỌC 1 TRANG TÀI SẢN TỪ SERVICEDESK PLUS
+def fetch_sdp_assets_page(
+    session: requests.Session,
+    start_index: int,
+    row_count: int = SDP_PAGE_SIZE,
+) -> tuple[list[dict], bool]:
+    """Đọc 1 trang tài sản từ SDP, trả về (danh_sách_assets, has_more_rows)."""
+    url = f"{SDP_BASE_URL}/assets"
+    params = {
+        "input_data": json.dumps({
+            "list_info": {
+                "row_count": row_count,
+                "start_index": start_index,
+            }
+        })
+    }
+    response = session.get(
+        url,
+        headers=SDP_HEADERS,
+        params=params,
+        verify=False,
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = safe_json(response)
+    assets = data.get("assets", [])
+    has_more = bool(data.get("list_info", {}).get("has_more_rows", False))
+    return assets, has_more
+
+
+# PHÂN TRANG ĐỌC TOÀN BỘ TÀI SẢN TỪ SERVICEDESK PLUS
+def get_all_sdp_assets(
     session: requests.Session,
     row_count: int = SDP_PAGE_SIZE,
-    target_site: str = TARGET_SITE,
 ) -> list[dict]:
-    url = f"{SDP_BASE_URL}/assets"
-    start_index = 1
-    page = 0
+    """Lặp qua các trang để lấy toàn bộ tài sản từ SDP."""
     all_assets: list[dict] = []
+    start_index = 1
+    page = 1
 
     while True:
-        page += 1
-        params = {
-            "input_data": json.dumps({
-                "list_info": {
-                    "row_count": row_count,
-                    "start_index": start_index,
-                }
-            })
-        }
         try:
-            response = session.get(
-                url,
-                headers=SDP_HEADERS,
-                params=params,
-                verify=False,
-                timeout=30,
-            )
-            response.raise_for_status()
-            data = safe_json(response)
-            assets = data.get("assets", [])
-            list_info_resp = data.get("list_info", {})
-            has_more = bool(list_info_resp.get("has_more_rows", False))
-
-            print(
-                f"[SDP] Trang {page} (start_index={start_index}): "
-                f"đọc {len(assets)} tài sản | has_more_rows={has_more}"
-            )
-            all_assets.extend(assets)
-
-            if not assets or not has_more:
-                break
-
-            start_index += row_count
+            assets, has_more = fetch_sdp_assets_page(session, start_index, row_count)
         except Exception as e:
             print(f"[SDP ERROR] Lỗi khi đọc trang {page} từ ServiceDesk Plus: {e}")
             break
 
-    if target_site:
-        filtered = [
-            a for a in all_assets
-            if extract_site_name(a).upper() == target_site.upper()
-        ]
         print(
-            f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản trên SDP | "
-            f"Thuộc site '{target_site}': {len(filtered)} tài sản."
+            f"[SDP] Trang {page} (start_index={start_index}): "
+            f"đọc {len(assets)} tài sản | has_more_rows={has_more}"
         )
-        return filtered
+        all_assets.extend(assets)
 
-    print(f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản.")
+        if not assets or not has_more:
+            break
+
+        start_index += row_count
+        page += 1
+
     return all_assets
+
+
+def filter_assets_by_site(assets: list[dict], target_site: str) -> list[dict]:
+    """Lọc danh sách tài sản theo tên site (không phân biệt hoa/thường)."""
+    if not target_site:
+        return assets
+    return [a for a in assets if extract_site_name(a).upper() == target_site.upper()]
 
 
 # KIỂM TRA KẾT NỐI SNIPE-IT
@@ -226,7 +231,7 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
 
 
 # CHẠY CHƯƠNG TRÌNH
-if __name__ == "__main__":l
+if __name__ == "__main__":
     print(f"=== BẮT ĐẦU KIỂM TRA ĐỒNG BỘ SDP -> SNIPE-IT (SITE={TARGET_SITE}, DRY_RUN={DRY_RUN}) ===")
 
     if not validate_tokens():
@@ -240,11 +245,15 @@ if __name__ == "__main__":l
         if not test_snipeit_connection(session):
             sys.exit(1)
 
-        assets = get_sdp_assets(
-            session,
-            row_count=SDP_PAGE_SIZE,
-            target_site=TARGET_SITE,
-        )
+        all_assets = get_all_sdp_assets(session, row_count=SDP_PAGE_SIZE)
+        assets = filter_assets_by_site(all_assets, TARGET_SITE)
+        if TARGET_SITE:
+            print(
+                f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản trên SDP | "
+                f"Thuộc site '{TARGET_SITE}': {len(assets)} tài sản."
+            )
+        else:
+            print(f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản.")
         if not assets:
             sys.exit(1)
 
