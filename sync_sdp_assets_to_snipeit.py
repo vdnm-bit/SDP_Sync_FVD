@@ -83,25 +83,52 @@ def extract_site_name(asset: dict) -> str:
     return (asset.get("site_name") or "").strip()
 
 
+def _clean_str(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def extract_asset_serial(asset: dict) -> str:
+    """Cho /api/v3/assets (Printer, Switch, Router, AP...): org -> discovered."""
+    return (
+        _clean_str(asset.get("org_serial_number"))
+        or _clean_str(asset.get("discovered_serial_number"))
+    )
+
+
+def extract_workstation_serial(ws: dict) -> str:
+    """Cho /api/v3/workstations (Laptop, Desktop, Tablet, Others)."""
+    org_serial = _clean_str(ws.get("org_serial_number"))
+    cs = ws.get("computer_system") if isinstance(ws.get("computer_system"), dict) else {}
+    service_tag = _clean_str(cs.get("service_tag"))
+
+    os_info = ws.get("operating_system")
+    os_name = _clean_str(os_info.get("os") if isinstance(os_info, dict) else os_info).lower()
+    model = _clean_str(cs.get("model")).lower()
+
+    if "ipad" in model or "ios" in os_name:
+        return org_serial
+
+    if "macbook" in model or "mac" in os_name:
+        return org_serial or service_tag
+
+    return service_tag or org_serial
+
+
 def extract_serial(asset: dict) -> str:
-    """Ưu tiên lấy discovered_serial_number, nếu trống thì lấy org_serial_number."""
-    discovered = asset.get("discovered_serial_number")
-    if isinstance(discovered, str) and discovered.strip():
-        return discovered.strip()
-    org = asset.get("org_serial_number")
-    if isinstance(org, str) and org.strip():
-        return org.strip()
-    return ""
+    """Chọn đúng rule lấy Serial theo nguồn endpoint (/workstations hay /assets)."""
+    if asset.get("_sdp_source") == "workstations":
+        return extract_workstation_serial(asset)
+    return extract_asset_serial(asset)
 
 
-# ĐỌC 1 TRANG TÀI SẢN TỪ SERVICEDESK PLUS
-def fetch_sdp_assets_page(
+def fetch_sdp_page(
     session: requests.Session,
+    endpoint: str,
     start_index: int,
     row_count: int = SDP_PAGE_SIZE,
 ) -> tuple[list[dict], bool]:
-    """Đọc 1 trang tài sản từ SDP, trả về (danh_sách_assets, has_more_rows)."""
-    url = f"{SDP_BASE_URL}/assets"
+    """Đọc 1 trang từ SDP endpoint, trả về (danh_sách_bản_ghi, has_more_rows)."""
+    url = f"{SDP_BASE_URL}/{endpoint}"
     params = {
         "input_data": json.dumps({
             "list_info": {
@@ -119,41 +146,70 @@ def fetch_sdp_assets_page(
     )
     response.raise_for_status()
     data = safe_json(response)
-    assets = data.get("assets", [])
+    items = data.get(endpoint, [])
     has_more = bool(data.get("list_info", {}).get("has_more_rows", False))
-    return assets, has_more
+    return items, has_more
 
 
-# PHÂN TRANG ĐỌC TOÀN BỘ TÀI SẢN TỪ SERVICEDESK PLUS
-def get_all_sdp_assets(
+def get_all_sdp_records(
     session: requests.Session,
+    endpoint: str,
     row_count: int = SDP_PAGE_SIZE,
 ) -> list[dict]:
-    """Lặp qua các trang để lấy toàn bộ tài sản từ SDP."""
-    all_assets: list[dict] = []
+    """Lặp qua các trang để lấy toàn bộ bản ghi từ /assets hoặc /workstations."""
+    all_items: list[dict] = []
     start_index = 1
     page = 1
 
     while True:
         try:
-            assets, has_more = fetch_sdp_assets_page(session, start_index, row_count)
+            items, has_more = fetch_sdp_page(session, endpoint, start_index, row_count)
         except Exception as e:
-            print(f"[SDP ERROR] Lỗi khi đọc trang {page} từ ServiceDesk Plus: {e}")
+            print(f"[SDP ERROR] Lỗi khi đọc /{endpoint} trang {page}: {e}")
             break
 
         print(
-            f"[SDP] Trang {page} (start_index={start_index}): "
-            f"đọc {len(assets)} tài sản | has_more_rows={has_more}"
+            f"[SDP/{endpoint}] Trang {page} (start_index={start_index}): "
+            f"đọc {len(items)} bản ghi | has_more_rows={has_more}"
         )
-        all_assets.extend(assets)
+        for item in items:
+            item["_sdp_source"] = endpoint
+        all_items.extend(items)
 
-        if not assets or not has_more:
+        if not items or not has_more:
             break
 
         start_index += row_count
         page += 1
 
-    return all_assets
+    return all_items
+
+
+def merge_assets_and_workstations(
+    assets: list[dict],
+    workstations: list[dict],
+) -> list[dict]:
+    """Gộp /assets và /workstations theo id; ưu tiên bản ghi /workstations nếu trùng id."""
+    ws_by_id = {str(ws.get("id")): ws for ws in workstations if ws.get("id") is not None}
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for asset in assets:
+        aid = asset.get("id")
+        key = str(aid) if aid is not None else None
+        if key and key in ws_by_id:
+            merged.append(ws_by_id[key])
+            seen_ids.add(key)
+        else:
+            merged.append(asset)
+            if key:
+                seen_ids.add(key)
+
+    for key, ws in ws_by_id.items():
+        if key not in seen_ids:
+            merged.append(ws)
+
+    return merged
 
 
 def filter_assets_by_site(assets: list[dict], target_site: str) -> list[dict]:
@@ -233,10 +289,11 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
     payload = {
         "name": name,
         "asset_tag": asset_tag,
-        "serial": serial,
         "status_id": DEFAULT_STATUS_ID,
         "model_id": DEFAULT_MODEL_ID,
     }
+    if serial:
+        payload["serial"] = serial
 
     existing, lookup_err = find_snipeit_asset_by_tag(session, asset_tag)
     if lookup_err:
@@ -303,19 +360,25 @@ if __name__ == "__main__":
         if not test_snipeit_connection(session):
             sys.exit(1)
 
-        all_assets = get_all_sdp_assets(session, row_count=SDP_PAGE_SIZE)
+        raw_assets = get_all_sdp_records(session, "assets", row_count=SDP_PAGE_SIZE)
+        raw_workstations = get_all_sdp_records(session, "workstations", row_count=SDP_PAGE_SIZE)
+        all_assets = merge_assets_and_workstations(raw_assets, raw_workstations)
         assets = filter_assets_by_site(all_assets, TARGET_SITE)
         if TARGET_SITE:
             print(
-                f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản trên SDP | "
-                f"Thuộc site '{TARGET_SITE}': {len(assets)} tài sản."
+                f"[SDP] Hoàn tất quét: /assets={len(raw_assets)}, /workstations={len(raw_workstations)}, "
+                f"sau gộp={len(all_assets)} | Thuộc site '{TARGET_SITE}': {len(assets)} tài sản."
             )
         else:
-            print(f"[SDP] Hoàn tất quét: Tổng cộng {len(all_assets)} tài sản.")
+            print(
+                f"[SDP] Hoàn tất quét: /assets={len(raw_assets)}, /workstations={len(raw_workstations)}, "
+                f"sau gộp={len(all_assets)} tài sản."
+            )
         if not assets:
             sys.exit(1)
 
-        print(f"\n--- DUYỆT {len(assets)} TÀI SẢN FVD ---")
+        site_label = TARGET_SITE or "TẤT CẢ"
+        print(f"\n--- DUYỆT {len(assets)} TÀI SẢN {site_label} ---")
         for item in assets:
             raw_tag = item.get("asset_tag")
             if not (isinstance(raw_tag, str) and raw_tag.strip()) and item.get("id") is not None:
