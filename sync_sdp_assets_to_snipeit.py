@@ -1,8 +1,8 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from urllib.parse import quote
 import requests
 import urllib3
 
@@ -239,36 +239,85 @@ def test_snipeit_connection(session: requests.Session) -> bool:
         return False
 
 
-# TRA CỨU TÀI SẢN TRÊN SNIPE-IT THEO ASSET_TAG
-def find_snipeit_asset_by_tag(
+# GỌI API SNIPE-IT CÓ TỰ ĐỘNG CHỜ KHI GẶP HTTP 429 (RATE LIMIT)
+def snipeit_request(
     session: requests.Session,
-    asset_tag: str,
-) -> tuple[dict | None, str | None]:
-    """
-    Trả về (asset_dict, None) nếu tìm thấy,
-    (None, None) nếu chưa tồn tại,
-    (None, error_msg) nếu lỗi kết nối/API.
-    """
-    encoded_tag = quote(asset_tag, safe="")
-    url = f"{SNIPEIT_BASE_URL}/hardware/bytag/{encoded_tag}"
-    try:
-        res = session.get(url, headers=SNIPEIT_HEADERS, timeout=15)
+    method: str,
+    url: str,
+    max_retries: int = 3,
+    **kwargs,
+) -> requests.Response:
+    for attempt in range(max_retries + 1):
+        res = session.request(method, url, headers=SNIPEIT_HEADERS, timeout=15, **kwargs)
+        if res.status_code != 429 or attempt == max_retries:
+            return res
+
         body = safe_json(res)
-        if res.status_code == 404:
-            return None, None
-        if not res.ok:
-            return None, f"HTTP {res.status_code} | {body}"
-        if body.get("status") == "error":
-            return None, None
-        if body.get("id") is not None:
-            return body, None
-        return None, None
+        try:
+            wait_sec = int(body.get("retryAfter") or res.headers.get("Retry-After") or 60) + 1
+        except (TypeError, ValueError):
+            wait_sec = 60
+        print(f"  [RATE LIMIT 429] Tạm nghỉ {wait_sec}s rồi thử lại (lần {attempt + 1}/{max_retries})...")
+        time.sleep(wait_sec)
+    return res
+
+
+# TẢI TOÀN BỘ TÀI SẢN TRÊN SNIPE-IT 1 LẦN VÀO RAM (INDEX BY_TAG & BY_SERIAL)
+def load_all_snipeit_assets(
+    session: requests.Session,
+    limit: int = 500,
+) -> tuple[dict[str, dict], dict[str, dict]] | tuple[None, None]:
+    """
+    Tải toàn bộ hardware từ Snipe-IT (mỗi lần tối đa 500 dòng) để tránh lỗi 429.
+    Trả về (by_tag, by_serial) với key đã lowercase; nếu lỗi kết nối trả về (None, None).
+    """
+    by_tag: dict[str, dict] = {}
+    by_serial: dict[str, dict] = {}
+    offset = 0
+    total = 0
+
+    try:
+        while True:
+            res = snipeit_request(
+                session,
+                "GET",
+                f"{SNIPEIT_BASE_URL}/hardware",
+                params={"limit": limit, "offset": offset},
+            )
+            res.raise_for_status()
+            data = safe_json(res)
+            rows = data.get("rows", [])
+            total = data.get("total", len(rows))
+
+            for row in rows:
+                tag = _clean_str(row.get("asset_tag")).lower()
+                serial = _clean_str(row.get("serial")).lower()
+                if tag:
+                    by_tag[tag] = row
+                if serial:
+                    by_serial[serial] = row
+
+            offset += limit
+            if not rows or offset >= total:
+                break
+
+        print(
+            f"[Snipe-IT] Kết nối thành công! Đã nạp {total} tài sản vào RAM "
+            f"(by_tag={len(by_tag)}, by_serial={len(by_serial)})."
+        )
+        return by_tag, by_serial
     except Exception as e:
-        return None, f"Exception: {e}"
+        print(f"[Snipe-IT ERROR] Không tải được danh sách tài sản từ Snipe-IT: {e}")
+        return None, None
 
 
 # HÀM ĐẨY / CẬP NHẬT 1 TÀI SẢN SANG SNIPE-IT
-def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
+def push_asset_to_snipeit(
+    session: requests.Session,
+    asset: dict,
+    by_tag: dict[str, dict],
+    by_serial: dict[str, dict],
+) -> str:
     asset_id = asset.get("id")
     name = (asset.get("name") or "Unknown").strip()
 
@@ -286,6 +335,14 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
 
     serial = extract_serial(asset)
 
+    # Tra cứu trong RAM: ưu tiên asset_tag, nếu không thấy thì tra tiếp theo serial
+    existing = by_tag.get(asset_tag.lower())
+    match_by = "asset_tag" if existing else ""
+    if not existing and serial:
+        existing = by_serial.get(serial.lower())
+        if existing:
+            match_by = "serial"
+
     payload = {
         "name": name,
         "asset_tag": asset_tag,
@@ -295,19 +352,20 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
     if serial:
         payload["serial"] = serial
 
-    existing, lookup_err = find_snipeit_asset_by_tag(session, asset_tag)
-    if lookup_err:
-        print(f"  [FAIL] Tra cứu {name} (tag={asset_tag}) -> {lookup_err}")
-        return "fail"
+    # Nếu khớp theo serial và SDP chỉ dùng tag tự sinh -> giữ nguyên asset_tag cũ trên Snipe-IT
+    if existing and match_by == "serial" and is_auto_tag and existing.get("asset_tag"):
+        payload["asset_tag"] = existing["asset_tag"]
 
     tag_note = " (tự sinh)" if is_auto_tag else ""
+    match_note = f" [khớp {match_by}]" if existing else ""
 
     if DRY_RUN:
         if existing:
             snipeit_id = existing.get("id")
+            snipeit_tag = existing.get("asset_tag", "")
             print(
-                f"  [DRY_RUN][UPDATE] id={snipeit_id} | Name='{name}' | "
-                f"Tag='{asset_tag}'{tag_note} | Serial='{serial}'"
+                f"  [DRY_RUN][UPDATE] id={snipeit_id}{match_note} | Name='{name}' | "
+                f"SDP_Tag='{asset_tag}'{tag_note} | SnipeIT_Tag='{snipeit_tag}' | Serial='{serial}'"
             )
             return "updated"
         print(
@@ -320,28 +378,39 @@ def push_asset_to_snipeit(session: requests.Session, asset: dict) -> str:
         snipeit_id = existing.get("id")
         url = f"{SNIPEIT_BASE_URL}/hardware/{snipeit_id}"
         try:
-            res = session.patch(url, headers=SNIPEIT_HEADERS, json=payload, timeout=15)
+            res = snipeit_request(session, "PATCH", url, json=payload)
             body = safe_json(res)
             if res.ok and body.get("status") == "success":
-                print(f"  [UPDATE] Đã cập nhật: {name} (tag={asset_tag}, id={snipeit_id})")
+                print(
+                    f"  [UPDATE] Đã cập nhật{match_note}: {name} "
+                    f"(tag={payload['asset_tag']}, id={snipeit_id})"
+                )
                 return "updated"
-            print(f"  [FAIL][UPDATE] {name} (tag={asset_tag}, id={snipeit_id}) -> HTTP {res.status_code} | {body}")
+            print(
+                f"  [FAIL][UPDATE] {name} (tag={payload['asset_tag']}, id={snipeit_id}) "
+                f"-> HTTP {res.status_code} | {body}"
+            )
             return "fail"
         except Exception as e:
-            print(f"  [FAIL][UPDATE] {name} (tag={asset_tag}, id={snipeit_id}) -> Exception: {e}")
+            print(f"  [FAIL][UPDATE] {name} (tag={payload['asset_tag']}, id={snipeit_id}) -> Exception: {e}")
             return "fail"
 
     url = f"{SNIPEIT_BASE_URL}/hardware"
     try:
-        res = session.post(url, headers=SNIPEIT_HEADERS, json=payload, timeout=15)
+        res = snipeit_request(session, "POST", url, json=payload)
         body = safe_json(res)
         if res.ok and body.get("status") == "success":
-            print(f"  [CREATE] Đã tạo tài sản: {name} (tag={asset_tag})")
+            created_obj = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+            if created_obj:
+                by_tag[payload["asset_tag"].lower()] = created_obj
+                if serial:
+                    by_serial[serial.lower()] = created_obj
+            print(f"  [CREATE] Đã tạo tài sản: {name} (tag={payload['asset_tag']})")
             return "created"
-        print(f"  [FAIL][CREATE] {name} (tag={asset_tag}) -> HTTP {res.status_code} | {body}")
+        print(f"  [FAIL][CREATE] {name} (tag={payload['asset_tag']}) -> HTTP {res.status_code} | {body}")
         return "fail"
     except Exception as e:
-        print(f"  [FAIL][CREATE] {name} (tag={asset_tag}) -> Exception: {e}")
+        print(f"  [FAIL][CREATE] {name} (tag={payload['asset_tag']}) -> Exception: {e}")
         return "fail"
 
 
@@ -357,7 +426,8 @@ if __name__ == "__main__":
     has_serial_count = 0
 
     with requests.Session() as session:
-        if not test_snipeit_connection(session):
+        by_tag, by_serial = load_all_snipeit_assets(session)
+        if by_tag is None or by_serial is None:
             sys.exit(1)
 
         raw_assets = get_all_sdp_records(session, "assets", row_count=SDP_PAGE_SIZE)
@@ -386,7 +456,7 @@ if __name__ == "__main__":
             if extract_serial(item):
                 has_serial_count += 1
 
-            result = push_asset_to_snipeit(session, item)
+            result = push_asset_to_snipeit(session, item, by_tag, by_serial)
             stats[result] = stats.get(result, 0) + 1
 
     print(f"\n=== TỔNG KẾT (DRY_RUN={DRY_RUN}) ===")
